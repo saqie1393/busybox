@@ -233,6 +233,7 @@ static int cbq_parse_opt(int argc, char **argv, struct nlmsghdr *n)
 #endif
 static int cbq_print_opt(struct rtattr *opt)
 {
+#ifdef TCA_CBQ_MAX /* CBQ was removed from Linux 6.8+ uapi headers */
 	struct rtattr *tb[TCA_CBQ_MAX+1];
 	struct tc_ratespec *r = NULL;
 	struct tc_cbq_lssopt *lss = NULL;
@@ -320,6 +321,9 @@ static int cbq_print_opt(struct rtattr *opt)
 		}
 	}
  done:
+#else
+	printf("(options for cbq)");
+#endif
 	return 0;
 }
 
