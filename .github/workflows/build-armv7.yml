@@ -25,8 +25,8 @@ jobs:
             qemu-user-static \
             file
 
-      # configs/hi6932_defconfig = router ke original v1.9.1 applets
-      # + v1.29.3 wale sab applets (static, ARMv7, soft-float).
+      # configs/hi6932_defconfig = router stock v1.9.1 + v1.29.3 + old busyboxx v1.21.1 applets
+      # (static, ARMv7, soft-float) -> drop-in replacement for /system/bin/busyboxx.
       # Applet list: configs/hi6932_applets.txt
       - name: Configure
         run: |

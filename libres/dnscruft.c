@@ -12,6 +12,7 @@
 #include <netdb.h>
 #include "dietdns.h"
 
+#include <stdio.h>
 #ifdef __BIONIC__
 #include <sys/system_properties.h>
 #endif
@@ -96,9 +97,52 @@ void __dns_readstartfiles(void) {
         ++_diet_res.nscount;
   }
 #else
-  /* testing */
-  parsesockaddr("127.0.0.1",&_diet_res.nsaddr_list[_diet_res.nscount]);
-  ++_diet_res.nscount;
+  /* Static glibc/musl build running on Android (e.g. Huawei Balong routers):
+   * 1) nameservers from /etc/resolv.conf,
+   * 2) else Android properties net.dns1..N via the getprop command,
+   * 3) else 127.0.0.1. */
+  {
+    char line[256];
+    FILE *fp;
+    int i;
+
+    if ((fp = fopen("/etc/resolv.conf", "r")) != NULL) {
+      while (_diet_res.nscount < DIET_MAXNS && fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "nameserver", 10) != 0 || (p[10] != ' ' && p[10] != '\t'))
+          continue;
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+        p[strcspn(p, " \t\r\n#;")] = '\0';
+        if (parsesockaddr(p, &_diet_res.nsaddr_list[_diet_res.nscount]))
+          ++_diet_res.nscount;
+      }
+      fclose(fp);
+    }
+
+    for (i = 1; _diet_res.nscount == 0 && i <= MAX_DNS_PROPERTIES; i++) {
+      char cmd[64];
+      snprintf(cmd, sizeof(cmd), "getprop %s%d 2>/dev/null", DNS_PROP_NAME_PREFIX, i);
+      fp = popen(cmd, "r");
+      if (!fp)
+        break;
+      line[0] = '\0';
+      if (fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, " \t\r\n")] = '\0';
+        if (line[0] && parsesockaddr(line, &_diet_res.nsaddr_list[_diet_res.nscount]))
+          ++_diet_res.nscount;
+      }
+      pclose(fp);
+      if (line[0] == '\0')
+        break; /* no more net.dnsN properties */
+    }
+
+    if (_diet_res.nscount == 0) {
+      parsesockaddr("127.0.0.1", &_diet_res.nsaddr_list[_diet_res.nscount]);
+      ++_diet_res.nscount;
+    }
+  }
 #endif
 }
 
