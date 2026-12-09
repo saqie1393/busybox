@@ -233,6 +233,74 @@ static char *parse_common(FILE *fp, struct passdb *db,
 	return buf;
 }
 
+#if ENABLE_FEATURE_ANDROID_AIDS
+/* Android's fixed IDs (system/core/include/private/android_filesystem_config.h).
+ * Used only when a name/id is not in /etc/passwd or /etc/group. */
+static const struct { char name[14]; unsigned short id; } android_ids[] = {
+	{ "root", 0 },          { "system", 1000 },    { "radio", 1001 },
+	{ "bluetooth", 1002 },  { "graphics", 1003 },  { "input", 1004 },
+	{ "audio", 1005 },      { "camera", 1006 },    { "log", 1007 },
+	{ "compass", 1008 },    { "mount", 1009 },     { "wifi", 1010 },
+	{ "adb", 1011 },        { "install", 1012 },   { "media", 1013 },
+	{ "dhcp", 1014 },       { "sdcard_rw", 1015 }, { "vpn", 1016 },
+	{ "keystore", 1017 },   { "usb", 1018 },       { "drm", 1019 },
+	{ "mdnsr", 1020 },      { "gps", 1021 },       { "media_rw", 1023 },
+	{ "mtp", 1024 },        { "drmrpc", 1026 },    { "nfc", 1027 },
+	{ "sdcard_r", 1028 },   { "clat", 1029 },      { "loop_radio", 1030 },
+	{ "media_drm", 1031 },  { "package_info", 1032 },
+	{ "sdcard_pics", 1033 },{ "sdcard_av", 1034 }, { "sdcard_all", 1035 },
+	{ "shell", 2000 },      { "cache", 2001 },     { "diag", 2002 },
+	{ "net_bt_admin", 3001 },{ "net_bt", 3002 },   { "inet", 3003 },
+	{ "net_raw", 3004 },    { "net_admin", 3005 }, { "net_bw_stats", 3006 },
+	{ "net_bw_acct", 3007 },{ "net_bt_stack", 3008 },
+	{ "misc", 9998 },       { "nobody", 9999 },
+};
+
+static char *parse_android_id(struct passdb *db, const char *key, int field_pos)
+{
+	char *buf = NULL;
+	unsigned i, id = 0;
+
+	if (field_pos != 0 && field_pos != 2)
+		return NULL;
+	if (db->numfields != sizeof(PW_DEF)-1 && db->numfields != sizeof(GR_DEF)-1)
+		return NULL; /* not passwd or group (e.g. shadow) */
+
+	if (field_pos == 2) {
+		/* key is a number (often utoa()'s static buffer: don't call utoa here) */
+		id = bb_strtou(key, NULL, 10);
+		if (errno)
+			return NULL;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(android_ids); i++) {
+		char *line;
+		FILE *fp;
+
+		if (field_pos == 0
+		 ? strcmp(key, android_ids[i].name) != 0
+		 : id != android_ids[i].id
+		) {
+			continue;
+		}
+		if (db->numfields == sizeof(PW_DEF)-1)
+			line = xasprintf("%s:x:%u:%u::/:/system/bin/sh\n",
+				android_ids[i].name, android_ids[i].id, android_ids[i].id);
+		else
+			line = xasprintf("%s:x:%u:\n",
+				android_ids[i].name, android_ids[i].id);
+		fp = fmemopen(line, strlen(line), "r");
+		if (fp) {
+			buf = parse_common(fp, db, key, field_pos);
+			fclose(fp);
+		}
+		free(line);
+		break;
+	}
+	return buf;
+}
+#endif
+
 static char *parse_file(struct passdb *db,
 		const char *key, int field_pos)
 {
@@ -243,6 +311,10 @@ static char *parse_file(struct passdb *db,
 		buf = parse_common(fp, db, key, field_pos);
 		fclose(fp);
 	}
+#if ENABLE_FEATURE_ANDROID_AIDS
+	if (!buf && key)
+		buf = parse_android_id(db, key, field_pos);
+#endif
 	return buf;
 }
 

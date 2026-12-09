@@ -11,12 +11,22 @@
  * Busybox port: Paul van Gool <pvangool at mimotech.com>
  *
  * modified for getopt32 by Arne Bernin <arne [at] alamut.de>
+ * "-c" option: Copyright (C) Huawei Technologies Co., Ltd. 2019-2019.
  */
 //config:config ARP
 //config:	bool "arp (10 kb)"
 //config:	default y
 //config:	help
 //config:	Manipulate the system ARP cache.
+//config:
+//config:config FEATURE_ARP_ADD_OPTIONS_C
+//config:	bool "Huawei 'arp -c SRCDEV -i DSTDEV' (send gratuitous ARP)"
+//config:	default n
+//config:	depends on ARP
+//config:	help
+//config:	Huawei firmware tools (cms, dhcps, dhcpc) run
+//config:	"arp -c SRCDEV -i DSTDEV": send three gratuitous ARPs with
+//config:	SRCDEV's IP and MAC out of DSTDEV. Replaces the "-p" option.
 
 //applet:IF_ARP(APPLET(arp, BB_DIR_SBIN, BB_SUID_DROP))
 
@@ -49,6 +59,9 @@
 #include <net/if_arp.h>
 #include <netinet/ether.h>
 #include <netpacket/packet.h>
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+# include <linux/if_ether.h>
+#endif
 
 #define DEBUG 0
 
@@ -68,6 +81,188 @@ enum {
 	ARP_OPT_s = (1 << 9),
 	ARP_OPT_v = (1 << 10) * DEBUG, /* debugging output flag */
 };
+
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+#define MAC_TARGET_ADDR "\x00\x00\x00\x00\x00\x00"
+#define MAC_BCAST_ADDR "\xff\xff\xff\xff\xff\xff"
+
+#define ATP_ARP_MAC_LEN 6
+#define ATP_ARP_IP_LEN 4
+#define ATP_ARP_PAD_LEN 18
+#define ATP_ARP_MAC_SETOFFE 32
+#define ATP_ARP_HADDR_SETOFFE 38
+#define ATP_ARP_PACKET_BIG 60
+
+struct arpMsg {
+	struct ethhdr eth_header; /* 00 Ethernet header */
+	u_short hardware_type; /* 0e hardware type (must be ARPHRD_ETHER) */
+	u_short protocol_type; /* 10 protocol type (must be ETH_P_IP) */
+	u_char hardware_len; /* 12 hardware address length (must be 6) */
+	u_char protocol_len; /* 13 protocol address length (must be 4) */
+	u_short operation; /* 14 ARP opcode */
+	u_char src_mac[ATP_ARP_MAC_LEN]; /* 16 sender's hardware address */
+	u_char src_ip[ATP_ARP_IP_LEN]; /* 1c sender's IP address */
+	u_char dst_mac[ATP_ARP_MAC_LEN]; /* 20 target's hardware address */
+	u_char dst_ip[ATP_ARP_IP_LEN]; /* 26 target's IP address */
+	u_char payload[ATP_ARP_PAD_LEN]; /* 2a pad for min. Ethernet payload (60 bytes) */
+} PACKED;
+
+static int atp_arp_init_packet(u_int32_t dst_addr, u_int32_t src_ip, const char *src_mac, struct arpMsg *arp)
+{
+	const int optval = 1;
+	int sock = -1;
+
+	memcpy(arp->eth_header.h_dest, MAC_BCAST_ADDR, ATP_ARP_MAC_LEN);
+	memcpy(arp->eth_header.h_source, src_mac, ATP_ARP_MAC_LEN);
+	arp->eth_header.h_proto = htons(ETH_P_ARP);
+	arp->hardware_type = htons(ARPHRD_ETHER);
+	arp->protocol_type = htons(ETH_P_IP);
+	arp->hardware_len = ATP_ARP_MAC_LEN;
+	arp->protocol_len = 4; /* protocol address length */
+	arp->operation = htons(ARPOP_REQUEST);
+	*((u_int *)arp->src_ip) = src_ip;
+	memcpy(arp->src_mac, src_mac, ATP_ARP_MAC_LEN);
+	*((u_int *)arp->dst_ip) = dst_addr;
+
+	if ((sock = socket(AF_INET, SOCK_PACKET, htons(ETH_P_ARP))) == -1) {
+		bb_error_msg("Could not open raw socket");
+		return -1;
+	}
+
+	if (setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &optval, sizeof(optval)) == -1) {
+		bb_error_msg("Could not setsocketopt on raw socket");
+		close(sock);
+		return -1;
+	}
+
+	return sock;
+}
+
+static unsigned int atp_arp_get_ifc_index(const char *interface, int *ifindex)
+{
+	int sockfd = -1;
+	struct ifreq ifr;
+
+	if ((sockfd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW)) < 0) {
+		bb_error_msg("socket failed");
+		return 1;
+	}
+
+	memset(&ifr, 0, sizeof(struct ifreq));
+	ifr.ifr_addr.sa_family = AF_INET;
+	if (strlen(interface) < IFNAMSIZ)
+		strcpy(ifr.ifr_name, interface);
+	if (ioctl(sockfd, SIOCGIFINDEX, &ifr) != 0) {
+		bb_error_msg("SIOCGIFINDEX failed");
+		close(sockfd);
+		return 1;
+	}
+
+	*ifindex = ifr.ifr_ifindex;
+	close(sockfd);
+	return 0;
+}
+
+static unsigned int atp_arp_get_ip_and_mac(const char *interface, unsigned int *ipaddr, unsigned char *macaddr)
+{
+	int sockfd = -1;
+	struct ifreq ifr;
+	struct sockaddr_in *ifraddr = NULL;
+
+	if ((sockfd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW)) < 0) {
+		bb_error_msg("atp,arp, socket failed");
+		return 1;
+	}
+
+	memset(&ifr, 0, sizeof(struct ifreq));
+	ifr.ifr_addr.sa_family = AF_INET;
+	if (strlen(interface) < IFNAMSIZ)
+		strcpy(ifr.ifr_name, interface);
+	if (ioctl(sockfd, SIOCGIFADDR, &ifr) != 0) {
+		bb_error_msg("atp,arp, SIOCGIFADDR failed");
+		close(sockfd);
+		return 1;
+	}
+	ifraddr = (struct sockaddr_in *)&ifr.ifr_addr;
+	*ipaddr = ifraddr->sin_addr.s_addr;
+
+	if (ioctl(sockfd, SIOCGIFHWADDR, &ifr) != 0) {
+		bb_error_msg("atp,arp, SIOCGIFHWADDR failed");
+		close(sockfd);
+		return 1;
+	}
+
+	memcpy(macaddr, ifr.ifr_hwaddr.sa_data, ATP_ARP_MAC_LEN);
+	close(sockfd);
+	return 0;
+}
+
+static unsigned int atp_arp_send_packet_main(const char *src_dev, const char *dst_dev)
+{
+	int flag;
+	int arpnum = 0;
+	struct arpMsg arp;
+	char buff[ATP_ARP_PACKET_BIG + 1] = {0};
+	int sock = -1;
+	struct ifreq interface;
+	unsigned int src_ipaddr;
+	unsigned char src_macaddr[ATP_ARP_MAC_LEN];
+	int dst_ifcindex;
+	struct sockaddr sa;
+
+	if ((src_dev == NULL) || (dst_dev == NULL))
+		return 0;
+
+	if (!(option_mask32 & ARP_OPT_p))
+		return 0;
+	if (atp_arp_get_ip_and_mac(src_dev, &src_ipaddr, src_macaddr) != 0)
+		return 0;
+
+	if (!(option_mask32 & ARP_OPT_i))
+		return 0;
+	if (atp_arp_get_ifc_index(dst_dev, &dst_ifcindex) != 0)
+		return 0;
+
+	memset(&arp, 0, sizeof(arp));
+	sock = atp_arp_init_packet(src_ipaddr, src_ipaddr, (const char *)src_macaddr, &arp);
+	if (sock == -1) {
+		bb_error_msg("Could not open raw socket");
+		return 0;
+	}
+
+	memcpy(buff, &arp, ATP_ARP_PACKET_BIG);
+	memcpy(buff + ATP_ARP_MAC_SETOFFE, MAC_TARGET_ADDR, ATP_ARP_MAC_LEN);
+	memcpy(buff + ATP_ARP_HADDR_SETOFFE, &src_ipaddr, ATP_ARP_IP_LEN);
+
+	memset(&interface, 0, sizeof(struct ifreq));
+	if (strlen(dst_dev) < IFNAMSIZ) {
+		strncpy(interface.ifr_ifrn.ifrn_name, dst_dev, IFNAMSIZ - 1);
+		interface.ifr_ifrn.ifrn_name[IFNAMSIZ - 1] = 0;
+	}
+	if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, (char *)&interface,
+		       sizeof(interface)) < 0) {
+		bb_error_msg("Could not setsocketopt on raw socket<dst_dev>");
+		close(sock);
+		return 0;
+	}
+
+	if ((flag = fcntl(sock, F_GETFL, 0)) >= 0)
+		(void)fcntl(sock, F_SETFL, (int)((unsigned int)flag | O_NONBLOCK));
+
+	memset(&sa, 0, sizeof(sa));
+	if (strlen(dst_dev) < sizeof(sa.sa_data))
+		strcpy(sa.sa_data, dst_dev);
+
+	while(arpnum < 3) { /* send three times free arp */
+		(void)sendto(sock, &buff, sizeof(arp), 0, &sa, sizeof(sa));
+
+		arpnum++;
+	}
+
+	close(sock);
+	return 1;
+}
+#endif
 
 enum {
 	sockfd = 3, /* active socket descriptor */
@@ -228,7 +423,13 @@ static void arp_getdevhw(char *ifname, struct sockaddr *sa)
 	struct ifreq ifr;
 	const struct hwtype *xhw;
 
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	memset(&ifr, 0, sizeof(struct ifreq));
+	if ((ifname != NULL) && (strlen(ifname) < IFNAMSIZ))
+		strncpy_IFNAMSIZ(ifr.ifr_name, ifname);
+#else
 	strncpy_IFNAMSIZ(ifr.ifr_name, ifname);
+#endif
 	ioctl_or_perror_and_die(sockfd, SIOCGIFHWADDR, &ifr,
 					"can't get HW-Address for '%s'", ifname);
 	if (hw_set && (ifr.ifr_hwaddr.sa_family != hw->type)) {
@@ -381,6 +582,10 @@ arp_disp(const char *name, char *ip, int type, int arp_flags,
 	xhw = get_hwntype(type);
 	if (xhw == NULL)
 		xhw = get_hwtype(DFLT_HW);
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	if (xhw == NULL)
+		return;
+#endif
 
 	printf("%s (%s) at ", name, ip);
 
@@ -406,7 +611,7 @@ static int arp_show(char *name)
 {
 	const char *host;
 	const char *hostname;
-	FILE *fp;
+	FILE *fp = NULL;
 	struct sockaddr sa;
 	int type, flags;
 	int num;
@@ -424,10 +629,32 @@ static int arp_show(char *name)
 			bb_simple_herror_msg_and_die(name);
 		}
 		host = xstrdup(ap->sprint(&sa, 1));
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+		if (host == NULL)
+			return 0;
+#endif
 	}
 	fp = xfopen_for_read("/proc/net/arp");
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	if (fp == NULL) {
+		if (host != NULL)
+			free((char*)host);
+		return 0;
+	}
+#endif
 	/* Bypass header -- read one line */
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	if (fgets(line, sizeof(line), fp) == NULL) {
+		if (host != NULL)
+			free((char*)host);
+
+		if (fp != NULL)
+			fclose(fp);
+		return 0;
+	}
+#else
 	fgets(line, sizeof(line), fp);
+#endif
 
 	/* Read the ARP cache entries. */
 	while (fgets(line, sizeof(line), fp)) {
@@ -502,9 +729,18 @@ int arp_main(int argc UNUSED_PARAM, char **argv)
 	//if (!hw)
 	//	bb_error_msg_and_die("%s: %s not supported", DFLT_HW, "hardware type");
 
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	opts = getopt32(argv, "A:c:H:t:i:adnDsv", &protocol, &protocol,
+				 &hw_type, &hw_type, &device);
+#else
 	opts = getopt32(argv, "A:p:H:t:i:adnDsv", &protocol, &protocol,
 				 &hw_type, &hw_type, &device);
+#endif
 	argv += optind;
+#if ENABLE_FEATURE_ARP_ADD_OPTIONS_C
+	if (atp_arp_send_packet_main(protocol,(char *)device) == 1)
+		return 0;
+#endif
 	if (opts & (ARP_OPT_A | ARP_OPT_p)) {
 		ap = get_aftype(protocol);
 		if (!ap)

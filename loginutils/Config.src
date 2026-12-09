@@ -38,6 +38,17 @@ config USE_BB_PWD_GRP
 
 	If you enable this option, it will add about 1.5k.
 
+config FEATURE_ANDROID_AIDS
+	bool "Know Android's built-in user/group names (system, radio, shell...)"
+	default n
+	depends on USE_BB_PWD_GRP
+	help
+	Android has no /etc/passwd entries for its fixed IDs (system=1000,
+	radio=1001, shell=2000, ...); its own libc knows them built-in.
+	With this option, names and IDs not found in /etc/passwd or
+	/etc/group fall back to that built-in table, so commands like
+	"chown system:system FILE" work in a static busybox on Android.
+
 config USE_BB_SHADOW
 	bool "Use internal shadow password functions"
 	default y
